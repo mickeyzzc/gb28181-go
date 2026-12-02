@@ -185,7 +185,7 @@ func (s *Server) handleNotify(req sip.Request, tx sip.ServerTransaction) {
 	case manscdp.CmdCatalog:
 		p := payload.(manscdp.CatalogNotify)
 		slog.Info("gb28181: catalog change notified", "device", p.DeviceID, "channels", len(p.Item))
-		s.mergeCatalogChannels(p.DeviceID, p.Item)
+		s.mergeCatalogChannels(p.DeviceID, p.Item, p.SumNum)
 	case manscdp.CmdAlarm:
 		s.handleAlarm(payload.(manscdp.Alarm))
 	case manscdp.CmdMobilePosition:
