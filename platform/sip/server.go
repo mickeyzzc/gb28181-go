@@ -109,6 +109,18 @@ type CameraEnroller interface {
 	SetGB28181SubChannel(deviceID, channelID, subChannelID string) error
 }
 
+// CameraRetirer optionally retires a camera whose channel a device stopped
+// listing in its catalog (#177). The SIP server asserts this from the wired
+// CameraEnroller value, so existing implementations keep compiling: hosts
+// that don't implement it still get channel/session retirement from the
+// server, only the camera-archive step is skipped.
+type CameraRetirer interface {
+	// RetireGB28181Camera archives the camera bound to a channel the device
+	// no longer lists and disconnects its sessions. No-op when no camera is
+	// bound to the channel.
+	RetireGB28181Camera(deviceID, channelID string) error
+}
+
 // inviteDialog remembers the INVITE request and its final response for an
 // active channel session so an in-dialog SIP BYE can be built later.
 type inviteDialog struct {
@@ -131,6 +143,12 @@ type Server struct {
 
 	mu      sync.Mutex
 	started bool
+
+	// catalogMu serializes catalog merges (#177): two catalogs for the same
+	// device arriving concurrently (UDP reordering) must not interleave, or
+	// one merge could retire a channel the other just registered. Merges are
+	// rare (one per device catalog refresh), so one lock is enough.
+	catalogMu sync.Mutex
 
 	onInvite    func(deviceID, channelID string) // Hook for SessionManager
 	onBye       func(deviceID, channelID string) // Hook for SessionManager
@@ -1603,7 +1621,7 @@ func (s *Server) handleMessage(req sip.Request, tx sip.ServerTransaction) {
 		// request (handleNotify) but tolerate it here rather than panic.
 		if n, ok := payload.(manscdp.CatalogNotify); ok {
 			slog.Info("gb28181: catalog received (notify form)", "device", n.DeviceID, "channels", len(n.Item))
-			s.mergeCatalogChannels(n.DeviceID, n.Item)
+			s.mergeCatalogChannels(n.DeviceID, n.Item, n.SumNum)
 			break
 		}
 		p, ok := payload.(manscdp.Catalog)
@@ -1611,7 +1629,7 @@ func (s *Server) handleMessage(req sip.Request, tx sip.ServerTransaction) {
 			break
 		}
 		slog.Info("gb28181: catalog received", "device", p.DeviceID, "channels", len(p.Item))
-		s.mergeCatalogChannels(p.DeviceID, p.Item)
+		s.mergeCatalogChannels(p.DeviceID, p.Item, p.SumNum)
 	case manscdp.CmdRecordInfo:
 		p := payload.(manscdp.RecordInfo)
 		slog.Info("gb28181: record info received", "device", p.DeviceID,
@@ -1706,8 +1724,13 @@ func (s *Server) handleMessage(req sip.Request, tx sip.ServerTransaction) {
 
 // mergeCatalogChannels ingests a channel list from a catalog response or a
 // catalog-change NOTIFY: registers channels, persists them, enrolls cameras
-// for new ones, and auto-INVITEs channels that have a camera but no session.
-func (s *Server) mergeCatalogChannels(deviceID string, items []manscdp.Item) {
+// for new ones, auto-INVITEs channels that have a camera but no session, and
+// retires channels the list no longer contains (issue #177; sumNum is the
+// message's SumNum — the catalog's total item count — used as the
+// completeness proof).
+func (s *Server) mergeCatalogChannels(deviceID string, items []manscdp.Item, sumNum int) {
+	s.catalogMu.Lock()
+	defer s.catalogMu.Unlock()
 	// Source host for cross-protocol auto-enroll dedup (dual-protocol cameras
 	// that already stream via ONVIF/RTSP from the same IP).
 	srcHost := ""
@@ -1800,6 +1823,9 @@ func (s *Server) mergeCatalogChannels(deviceID string, items []manscdp.Item) {
 			}
 		}
 	}
+	// Retire channels the device stopped listing. Runs before the series
+	// continues so auto-INVITE below only sees the current catalog (#177).
+	s.retireAbsentCatalogChannels(deviceID, items, sumNum)
 	// A catalog with real (non-parental) channels supersedes the device-self
 	// pseudo-channel created speculatively at first REGISTER — and retires a
 	// gateway platform's self-listed item (#105) — UNLESS the self item is
@@ -1853,6 +1879,107 @@ func channelStatusString(status int32) string {
 		return "playing"
 	default:
 		return "idle"
+	}
+}
+
+// retireAbsentCatalogChannels unregisters channels that a COMPLETE catalog no
+// longer lists (#177): upstream platforms keep every channel the device ever
+// reported, so a channel removed/archived downstream stays as a dead entry
+// whose INVITEs always 404 (MiBeeNvr #1292).
+//
+// Retirement is destructive (the host archives the channel's camera, DB row
+// and session), so only a message that provably carries the whole catalog may
+// trigger it:
+//   - SumNum must be present and match the item count — a paged catalog (one
+//     page per MESSAGE, SumNum = total across pages) merges additively, as
+//     before; devices that omit SumNum are never retired from (their catalogs
+//     cannot be distinguished from partial change notifications)
+//   - the list must name at least one real (non-parental) channel — an empty
+//     or org-tree-only anomaly never clears a device
+//
+// The device-self pseudo-channel has its own lifecycle (#352/#105) and is
+// never retired here.
+func (s *Server) retireAbsentCatalogChannels(deviceID string, items []manscdp.Item, sumNum int) {
+	if sumNum <= 0 || len(items) < sumNum {
+		return
+	}
+	present := make(map[string]struct{}, len(items)+1)
+	present[deviceID] = struct{}{}
+	realChannels := 0
+	for _, item := range items {
+		if item.Parental == 1 {
+			continue
+		}
+		realChannels++
+		present[item.DeviceID] = struct{}{}
+	}
+	if realChannels == 0 {
+		return
+	}
+	// In-memory channels first: catalogs may have been merged since the last
+	// restart. Rows persisted from before a restart are not in the registry —
+	// they are pruned from the store as well so a channel deleted while the
+	// host was down does not survive as a stored dead entry.
+	retired := make(map[string]struct{})
+	for _, ch := range s.deviceMgr.Channels(deviceID) {
+		if _, ok := present[ch.ID]; ok {
+			continue
+		}
+		retired[ch.ID] = struct{}{}
+		s.retireCatalogChannel(deviceID, ch.ID)
+	}
+	if s.db == nil {
+		return
+	}
+	rows, err := s.db.ListGB28181Channels(context.Background(), deviceID)
+	if err != nil {
+		slog.Debug("gb28181: list stored channels for retirement", "device", deviceID, "error", err)
+		return
+	}
+	for _, row := range rows {
+		if _, ok := present[row.ID]; ok {
+			continue
+		}
+		if _, ok := retired[row.ID]; ok {
+			continue
+		}
+		s.retireCatalogChannel(deviceID, row.ID)
+	}
+}
+
+// retireCatalogChannel tears down one channel that vanished from a device's
+// complete catalog: stops its media sessions, asks the host to archive the
+// bound camera (CameraRetirer, when implemented), then drops the in-memory and
+// persisted channel rows.
+func (s *Server) retireCatalogChannel(deviceID, channelID string) {
+	slog.Info("gb28181: channel missing from complete catalog — retiring",
+		"device", deviceID, "channel", channelID)
+	idle := true
+	if ch, ok := s.deviceMgr.FindChannel(deviceID, channelID); ok {
+		idle = ch.Status.Load() == int32(platform.ChannelIdle)
+	}
+	if !idle || s.sessionMgr.GetReceiver(channelID) != nil {
+		if err := s.ByeChannel(deviceID, channelID); err != nil {
+			slog.Debug("gb28181: retire channel session", "channel", channelID, "error", err)
+		}
+	}
+	if s.sessionMgr.PlaybackActive(channelID) {
+		if err := s.sessionMgr.ByePlayback(channelID); err != nil {
+			slog.Debug("gb28181: retire channel playback session", "channel", channelID, "error", err)
+		}
+	}
+	if enrol := s.enroller(); enrol != nil {
+		if retirer, ok := enrol.(CameraRetirer); ok {
+			if err := retirer.RetireGB28181Camera(deviceID, channelID); err != nil {
+				slog.Warn("gb28181: retire channel camera", "device", deviceID, "channel", channelID, "error", err)
+			}
+		}
+	}
+	s.deviceMgr.UnregisterChannel(deviceID, channelID)
+	if s.db != nil {
+		if err := s.db.DeleteGB28181Channel(context.Background(), channelID); err != nil {
+			slog.Warn("gb28181: failed to delete retired channel row", "channel", channelID, "error", err)
+		}
 	}
 }
 

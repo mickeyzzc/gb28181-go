@@ -94,6 +94,32 @@ The bus is deliberately lossy — events are notifications, not a queue.
 - The receive path: RTP reassembly (UDP and TCP-passive), jitter
   buffer, SSRC latch, MPEG-PS demux back to NAL units.
 
+## Catalog changes and channel retirement
+
+The catalog is the device's authoritative channel list. When one MESSAGE
+carries the **complete** list, channels the device no longer reports are
+retired (#177): their media sessions are stopped, the persisted rows are
+deleted, and the host is asked to archive the bound camera through the
+optional `CameraRetirer` interface
+(`RetireGB28181Camera(deviceID, channelID)`), asserted from the wired
+`CameraEnroller` value — existing enroller implementations keep compiling
+unchanged.
+
+Retirement destroys host-side data, so it only runs when the list is provably
+complete:
+
+- `SumNum` must be present and match the item count — a paged catalog (one
+  page per MESSAGE, `SumNum` = total across pages) keeps merging additively,
+  and messages without `SumNum` never retire;
+- the list must name at least one real (non-`Parental`) channel — an empty or
+  org-tree-only anomaly never clears a device;
+- the device-self pseudo-channel has its own lifecycle (#352/#105) and never
+  takes this path.
+
+Rows persisted by a previous host run are not in the in-memory registry after
+a restart; the first complete catalog prunes those too, so a channel deleted
+while the host was down does not survive as a stored dead entry.
+
 ## PTZ control
 
 `platform.NewPTZController(devices, sender)` builds the § A.3/A.4 senders for

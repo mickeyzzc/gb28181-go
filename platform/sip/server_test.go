@@ -644,6 +644,7 @@ type fakeEnroller struct {
 	mu           sync.Mutex
 	enrolled     []string // "deviceID/channelID"
 	archived     []string // "deviceID/channelID"
+	retired      []string // "deviceID/channelID" (#177)
 	subSet       []string // "deviceID/channelID->subChannelID"
 	subPersisted map[string]string
 	// invites records every OnGB28181Invite cameraID, in order (the
@@ -722,6 +723,33 @@ func (f *fakeEnroller) archivedContains(entry string) bool {
 	return slices.Contains(f.archived, entry)
 }
 
+// RetireGB28181Camera implements the optional CameraRetirer seam (#177).
+func (f *fakeEnroller) RetireGB28181Camera(deviceID, channelID string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.retired = append(f.retired, deviceID+"/"+channelID)
+	return nil
+}
+
+func (f *fakeEnroller) retiredContains(entry string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Contains(f.retired, entry)
+}
+
+// retiredCount counts retirements for one device (all channels).
+func (f *fakeEnroller) retiredCount(deviceID string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n := 0
+	for _, e := range f.retired {
+		if strings.HasPrefix(e, deviceID+"/") {
+			n++
+		}
+	}
+	return n
+}
+
 func (f *fakeEnroller) enrolledEmpty() bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -797,7 +825,7 @@ func TestRetireDeviceSelfChannel(t *testing.T) {
 
 	srv.mergeCatalogChannels(testDeviceID, []manscdp.Item{
 		{DeviceID: testDeviceID + "1", Name: "Real Channel"},
-	})
+	}, 1)
 
 	_, ok := dm.FindChannel(testDeviceID, testDeviceID)
 	require.False(t, ok, "idle device-self channel must be retired when real channels exist")
@@ -818,14 +846,14 @@ func TestRetireDeviceSelfChannel_KeptWhenStreamingOrListed(t *testing.T) {
 	chA := &platform.Channel{ID: "dev-a", DeviceID: "dev-a"}
 	chA.Status.Store(int32(platform.ChannelPlaying))
 	dm.RegisterChannel("dev-a", chA)
-	srv.mergeCatalogChannels("dev-a", []manscdp.Item{{DeviceID: "dev-a-ch1"}})
+	srv.mergeCatalogChannels("dev-a", []manscdp.Item{{DeviceID: "dev-a-ch1"}}, 1)
 	_, ok := dm.FindChannel("dev-a", "dev-a")
 	require.True(t, ok, "playing device-self channel must be kept")
 
 	// Catalog lists the device ID itself: kept.
 	dm.Register(&platform.Device{ID: "dev-b", NetAddr: "127.0.0.1:60002"})
 	dm.RegisterChannel("dev-b", &platform.Channel{ID: "dev-b", DeviceID: "dev-b"})
-	srv.mergeCatalogChannels("dev-b", []manscdp.Item{{DeviceID: "dev-b"}})
+	srv.mergeCatalogChannels("dev-b", []manscdp.Item{{DeviceID: "dev-b"}}, 1)
 	_, ok = dm.FindChannel("dev-b", "dev-b")
 	require.True(t, ok, "device-self listed in catalog must be kept")
 	require.True(t, fe.archivedEmpty())
@@ -840,7 +868,7 @@ func TestRetireDeviceSelfChannel_NoRealChannels(t *testing.T) {
 
 	dm.Register(&platform.Device{ID: "dev-c", NetAddr: "127.0.0.1:60003"})
 	dm.RegisterChannel("dev-c", &platform.Channel{ID: "dev-c", DeviceID: "dev-c"})
-	srv.mergeCatalogChannels("dev-c", []manscdp.Item{{DeviceID: "org-1", Parental: 1}})
+	srv.mergeCatalogChannels("dev-c", []manscdp.Item{{DeviceID: "org-1", Parental: 1}}, 1)
 	_, ok := dm.FindChannel("dev-c", "dev-c")
 	require.True(t, ok, "parental-only catalog must not retire the device-self channel")
 }
@@ -861,7 +889,7 @@ func TestMergeCatalog_SelfItemIsPlatformID(t *testing.T) {
 	srv.mergeCatalogChannels("dev-d", []manscdp.Item{
 		{DeviceID: "dev-d", Name: ""},
 		{DeviceID: "dev-d-ch1", Name: "Real Channel"},
-	})
+	}, 2)
 
 	require.Eventually(t, func() bool { return fe.enrolledContains("dev-d/dev-d-ch1") },
 		2*time.Second, 20*time.Millisecond, "real channel must still be enrolled")
@@ -886,7 +914,7 @@ func TestRetireDeviceSelfChannel_MultiChannelCatalogArchivesGhost(t *testing.T) 
 	require.NoError(t, fe.EnsureGB28181Camera("dev-e", "dev-e", "", ""))           // historic ghost camera (seed: enrolled count = 1)
 
 	catalog := []manscdp.Item{{DeviceID: "dev-e"}, {DeviceID: "dev-e-ch1", Name: "Real"}}
-	srv.mergeCatalogChannels("dev-e", catalog)
+	srv.mergeCatalogChannels("dev-e", catalog, len(catalog))
 
 	_, ok := dm.FindChannel("dev-e", "dev-e")
 	require.False(t, ok, "idle self channel must retire when real channels exist")
@@ -895,10 +923,126 @@ func TestRetireDeviceSelfChannel_MultiChannelCatalogArchivesGhost(t *testing.T) 
 		"self item must not be re-enrolled by the catalog cycle")
 
 	// Next catalog cycle: nothing rebuilds (NVR-side archives stay dead).
-	srv.mergeCatalogChannels("dev-e", catalog)
+	srv.mergeCatalogChannels("dev-e", catalog, len(catalog))
 	require.Equal(t, 1, fe.enrolledCount("dev-e/dev-e"), "later catalog cycles must not rebuild the ghost")
 	_, ok = dm.FindChannel("dev-e", "dev-e")
 	require.False(t, ok)
+}
+
+// TestMergeCatalog_RetiresAbsentChannels (#177): a COMPLETE catalog that no
+// longer lists a channel retires it — the channel leaves the registry and the
+// store, the host is asked to archive its camera, and the channels the device
+// still lists keep their session status. Re-listing the channel later enrolls
+// it again (no tombstone).
+func TestMergeCatalog_RetiresAbsentChannels(t *testing.T) {
+	cfg := testConfig(t)
+	db := newFakeDeviceStore()
+	dm := platform.NewDeviceManager(60 * time.Second)
+	srv := NewServer(cfg, dm, platform.NewSessionManager(platform.NewPortManager(30000, 30100), cfg.ServerID), db)
+	require.NoError(t, srv.Start(context.Background()))
+	t.Cleanup(func() { _ = srv.Stop() })
+	fe := &fakeEnroller{}
+	srv.SetCameraEnroller(fe)
+
+	dm.Register(&platform.Device{ID: "dev-r", NetAddr: "127.0.0.1:60020"})
+	three := []manscdp.Item{
+		{DeviceID: "dev-r-ch1", Name: "One"},
+		{DeviceID: "dev-r-ch2", Name: "Two"},
+		{DeviceID: "dev-r-ch3", Name: "Three"},
+	}
+	srv.mergeCatalogChannels("dev-r", three, len(three))
+	require.Eventually(t, func() bool {
+		return fe.enrolledContains("dev-r/dev-r-ch1") &&
+			fe.enrolledContains("dev-r/dev-r-ch2") &&
+			fe.enrolledContains("dev-r/dev-r-ch3")
+	}, 2*time.Second, 20*time.Millisecond, "all three channels enroll cameras")
+
+	// A channel persisted from a previous host run, no longer in the registry:
+	// the first complete catalog after a restart must prune it too.
+	require.NoError(t, db.UpsertGB28181Channel(context.Background(), GB28181Channel{
+		ID: "dev-r-ch4", DeviceID: "dev-r", Status: "idle", UpdatedAt: time.Now(),
+	}))
+
+	// ch2 is actively streaming: the refresh must leave its session alone.
+	ch2, ok := dm.FindChannel("dev-r", "dev-r-ch2")
+	require.True(t, ok)
+	ch2.Status.Store(int32(platform.ChannelPlaying))
+
+	srv.mergeCatalogChannels("dev-r", three[:2], 2)
+
+	_, ok = dm.FindChannel("dev-r", "dev-r-ch3")
+	require.False(t, ok, "channel absent from a complete catalog must be unregistered")
+	require.True(t, fe.retiredContains("dev-r/dev-r-ch3"),
+		"the host must be asked to archive the retired channel's camera")
+	require.False(t, db.hasChannel("dev-r-ch3"), "the retired channel's store row must be deleted")
+	require.False(t, db.hasChannel("dev-r-ch4"), "stored channels the catalog omits must be pruned too")
+	require.True(t, fe.retiredContains("dev-r/dev-r-ch4"),
+		"a stored dead channel's camera must be archived on the first complete catalog")
+	require.True(t, db.hasChannel("dev-r-ch1"))
+
+	ch2, ok = dm.FindChannel("dev-r", "dev-r-ch2")
+	require.True(t, ok, "channels still listed survive the refresh")
+	require.Equal(t, int32(platform.ChannelPlaying), ch2.Status.Load(),
+		"a surviving channel's session status must not be reset")
+	require.False(t, fe.retiredContains("dev-r/dev-r-ch2"))
+
+	// A later catalog that lists the channel again re-registers it.
+	srv.mergeCatalogChannels("dev-r", three, len(three))
+	_, ok = dm.FindChannel("dev-r", "dev-r-ch3")
+	require.True(t, ok, "a re-listed channel must be registered again (no tombstone)")
+}
+
+// TestMergeCatalog_RetirementSafetyValves (#177): retirement is destructive,
+// so a catalog that cannot prove it is the whole list must merge additively:
+// paged responses (item count < SumNum), SumNum-less messages, empty catalogs
+// and org-tree-only (Parental=1) lists never retire anything.
+func TestMergeCatalog_RetirementSafetyValves(t *testing.T) {
+	cfg := testConfig(t)
+	db := newFakeDeviceStore()
+	dm := platform.NewDeviceManager(60 * time.Second)
+	srv := NewServer(cfg, dm, platform.NewSessionManager(platform.NewPortManager(30000, 30100), cfg.ServerID), db)
+	require.NoError(t, srv.Start(context.Background()))
+	t.Cleanup(func() { _ = srv.Stop() })
+	fe := &fakeEnroller{}
+	srv.SetCameraEnroller(fe)
+
+	cases := []struct {
+		name   string
+		device string
+		items  []manscdp.Item
+		sumNum int
+	}{
+		{"paged", "dev-page", []manscdp.Item{
+			{DeviceID: "dev-page-ch1"}, {DeviceID: "dev-page-ch2"},
+		}, 3},
+		{"sum-num-omitted", "dev-nosum", []manscdp.Item{
+			{DeviceID: "dev-nosum-ch1"}, {DeviceID: "dev-nosum-ch2"},
+		}, 0},
+		{"empty", "dev-empty", nil, 0},
+		{"empty-with-sum", "dev-empty-sum", nil, 3},
+		{"parental-only", "dev-org", []manscdp.Item{
+			{DeviceID: "dev-org-grp", Parental: 1},
+		}, 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dm.Register(&platform.Device{ID: tc.device, NetAddr: "127.0.0.1:60021"})
+			full := []manscdp.Item{
+				{DeviceID: tc.device + "-ch1"},
+				{DeviceID: tc.device + "-ch2"},
+				{DeviceID: tc.device + "-ch3"},
+			}
+			srv.mergeCatalogChannels(tc.device, full, len(full))
+
+			srv.mergeCatalogChannels(tc.device, tc.items, tc.sumNum)
+
+			for _, ch := range full {
+				_, ok := dm.FindChannel(tc.device, ch.DeviceID)
+				require.True(t, ok, "channel %s must survive a catalog that is not provably complete", ch.DeviceID)
+			}
+			require.Zero(t, fe.retiredCount(tc.device), "no retirement for a non-complete catalog")
+		})
+	}
 }
 
 func (f *fakeEnroller) GB28181RecordingWanted(deviceID, channelID string) bool { return false }
@@ -1042,6 +1186,14 @@ func (f *fakeDeviceStore) DeleteGB28181Channel(_ context.Context, channelID stri
 	return nil
 }
 
+// hasChannel reports whether the store still holds a channel row.
+func (f *fakeDeviceStore) hasChannel(channelID string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	_, ok := f.channels[channelID]
+	return ok
+}
+
 // TestServer_Message_UploadSnapShotFinished: the 2022 snapshot completion
 // notify (MESSAGE) must publish TopicGB28181SnapshotFinished with the
 // SessionID + SnapShotList and answer 200 — hosts close their pending
@@ -1096,7 +1248,7 @@ func TestMergeCatalog_PhotoelectricImagingType(t *testing.T) {
 	srv.mergeCatalogChannels(testDeviceID, []manscdp.Item{
 		{DeviceID: testDeviceID + "1", Name: "Visible"},
 		{DeviceID: testDeviceID + "2", Name: "Thermal", PhotoelectricImagingType: 2},
-	})
+	}, 2)
 
 	ch1, ok := dm.FindChannel(testDeviceID, testDeviceID+"1")
 	require.True(t, ok)

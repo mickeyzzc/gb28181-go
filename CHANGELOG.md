@@ -9,6 +9,22 @@ Releases are capability packages: merges accumulate on `main` silently
 and ship with the next tag (merge ≠ release). Only urgent security fixes
 are released out of band.
 
+## [Unreleased]
+
+### Fixed
+
+- **`platform`: catalog refresh retires channels the device stopped listing (#177)**:
+  `mergeCatalogChannels` only upserted, so a channel removed/archived on the
+  device stayed as a dead entry whose INVITEs always 404 (MiBeeNvr #1292).
+  A catalog message now retires absent channels — active sessions are stopped,
+  the in-memory registry and `DeviceStore` rows are dropped, and the optional
+  `CameraRetirer` interface (`RetireGB28181Camera`, asserted from the wired
+  `CameraEnroller`) lets the host archive the bound camera. Retirement only
+  runs when the message proves it carries the whole catalog: `SumNum` present
+  and equal to the item count (paged catalogs and `SumNum`-less messages keep
+  merging additively) and at least one real (non-`Parental`) channel present.
+  Re-listing a channel re-enrolls it; no tombstone is kept.
+
 ## [v0.16.1] — 2026-11-25
 
 ### Fixed
@@ -787,7 +803,7 @@ Initial release: GB/T 28181-2016/2022 device (UAC) package — SIP
 signaling, SDP, RTP/PS, MANSCDP codec (element+attribute forms, GB2312/
 GBK/GB18030/UTF-8), recording/playback index seams.
 
-[Unreleased]: https://github.com/mickeyzzc/gb28181-go/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/mickeyzzc/gb28181-go/compare/v0.16.1...HEAD
 [v0.6.0]: https://github.com/mickeyzzc/gb28181-go/compare/v0.5.0...v0.6.0
 [v0.5.0]: https://github.com/mickeyzzc/gb28181-go/compare/v0.4.0...v0.5.0
 [v0.4.0]: https://github.com/mickeyzzc/gb28181-go/compare/v0.3.0...v0.4.0
