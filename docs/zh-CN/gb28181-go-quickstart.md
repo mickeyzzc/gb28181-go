@@ -7,7 +7,7 @@
 ## 安装
 
 ```bash
-go get github.com/mickeyzzc/gb28181-go@v0.16.1
+go get github.com/mickeyzzc/gb28181-go@v0.16.2
 ```
 
 ## 最小示例

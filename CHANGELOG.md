@@ -9,7 +9,7 @@ Releases are capability packages: merges accumulate on `main` silently
 and ship with the next tag (merge ≠ release). Only urgent security fixes
 are released out of band.
 
-## [Unreleased]
+## [v0.16.2] — 2026-12-03
 
 ### Fixed
 
@@ -803,7 +803,8 @@ Initial release: GB/T 28181-2016/2022 device (UAC) package — SIP
 signaling, SDP, RTP/PS, MANSCDP codec (element+attribute forms, GB2312/
 GBK/GB18030/UTF-8), recording/playback index seams.
 
-[Unreleased]: https://github.com/mickeyzzc/gb28181-go/compare/v0.16.1...HEAD
+[Unreleased]: https://github.com/mickeyzzc/gb28181-go/compare/v0.16.2...HEAD
+[v0.16.2]: https://github.com/mickeyzzc/gb28181-go/compare/v0.16.1...v0.16.2
 [v0.6.0]: https://github.com/mickeyzzc/gb28181-go/compare/v0.5.0...v0.6.0
 [v0.5.0]: https://github.com/mickeyzzc/gb28181-go/compare/v0.4.0...v0.5.0
 [v0.4.0]: https://github.com/mickeyzzc/gb28181-go/compare/v0.3.0...v0.4.0
