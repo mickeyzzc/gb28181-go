@@ -110,6 +110,13 @@ enroller 实现无需修改即可编译。
 宿主重启后，数据库里来自上次运行的通道行不在内存注册表中；第一条完整
 目录同样会比对并清掉这些过期行，通道在宿主停机期间被删除也不会留下死条目。
 
+自动注册与退役可能并发：`EnsureGB28181Camera` 在后台 goroutine 中运行，
+宿主可能还没来得及绑定相机，完整目录就已把通道退役。库按
+`(deviceID, channelID)` 记录在途注册；退役落在注册途中时，会在 `Ensure`
+返回后再次调用 `RetireGB28181Camera` / `ArchiveGB28181Camera`，确保迟到的
+相机被归档（#180）。宿主因此必须把这两个回调当作**幂等**操作——`Ensure`
+可能与其并发执行。
+
 ## PTZ 控制
 
 `platform.NewPTZController(devices, sender)` 构造 § A.3/A.4 的 PTZ、预置位、

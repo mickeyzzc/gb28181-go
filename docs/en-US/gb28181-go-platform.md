@@ -120,6 +120,14 @@ Rows persisted by a previous host run are not in the in-memory registry after
 a restart; the first complete catalog prunes those too, so a channel deleted
 while the host was down does not survive as a stored dead entry.
 
+Auto-enrollment and retirement can race: `EnsureGB28181Camera` runs in a
+background goroutine, so a complete catalog can retire a channel before the
+host has bound its camera. The library tracks in-flight enrollments per
+`(deviceID, channelID)` and, when a retirement lands mid-enroll, re-issues
+`RetireGB28181Camera` / `ArchiveGB28181Camera` after `Ensure` returns so the
+late camera is archived (#180). Hosts must therefore implement both callbacks
+as **idempotent** operations — `Ensure` may run concurrently with them.
+
 ## PTZ control
 
 `platform.NewPTZController(devices, sender)` builds the § A.3/A.4 senders for

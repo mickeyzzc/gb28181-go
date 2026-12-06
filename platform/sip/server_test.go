@@ -1045,6 +1045,161 @@ func TestMergeCatalog_RetirementSafetyValves(t *testing.T) {
 	}
 }
 
+// blockingEnroller parks EnsureGB28181Camera for one channel so a test can
+// land a retirement mid-enroll (#180), and records host-callback order so the
+// re-applied retire/archive can be asserted to run AFTER Ensure returns.
+type blockingEnroller struct {
+	*fakeEnroller
+	target  string // "deviceID/channelID" whose Ensure blocks
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+
+	evMu   sync.Mutex
+	events []string
+}
+
+func newBlockingEnroller(target string) *blockingEnroller {
+	return &blockingEnroller{
+		fakeEnroller: &fakeEnroller{},
+		target:       target,
+		started:      make(chan struct{}),
+		release:      make(chan struct{}),
+	}
+}
+
+func (b *blockingEnroller) event(ev string) {
+	b.evMu.Lock()
+	b.events = append(b.events, ev)
+	b.evMu.Unlock()
+}
+
+func (b *blockingEnroller) EnsureGB28181Camera(deviceID, channelID, name, sourceIP string) error {
+	b.event("ensure-start:" + channelID)
+	if deviceID+"/"+channelID == b.target {
+		b.once.Do(func() { close(b.started) })
+		<-b.release
+	}
+	err := b.fakeEnroller.EnsureGB28181Camera(deviceID, channelID, name, sourceIP)
+	b.event("ensure-end:" + channelID)
+	return err
+}
+
+func (b *blockingEnroller) ArchiveGB28181Camera(deviceID, channelID string) error {
+	b.event("archive:" + channelID)
+	return b.fakeEnroller.ArchiveGB28181Camera(deviceID, channelID)
+}
+
+func (b *blockingEnroller) RetireGB28181Camera(deviceID, channelID string) error {
+	b.event("retire:" + channelID)
+	return b.fakeEnroller.RetireGB28181Camera(deviceID, channelID)
+}
+
+// eventsFor returns the host-callback events recorded for one channel.
+func (b *blockingEnroller) eventsFor(channelID string) []string {
+	b.evMu.Lock()
+	defer b.evMu.Unlock()
+	var out []string
+	for _, e := range b.events {
+		if strings.HasSuffix(e, ":"+channelID) {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// TestMergeCatalog_RetirementWinsOverInFlightAutoEnroll (#180): a complete
+// catalog that drops a channel must retire it even when that channel's
+// EnsureGB28181Camera is still running in the host. The first Retire callback
+// finds no camera (the host has not bound it yet), so the library must repeat
+// it after Ensure returns — otherwise the late camera survives as a ghost.
+func TestMergeCatalog_RetirementWinsOverInFlightAutoEnroll(t *testing.T) {
+	cfg := testConfig(t)
+	srv, dm := startTestServer(t, cfg)
+	be := newBlockingEnroller("dev-mid/dev-mid-ch2")
+	srv.SetCameraEnroller(be)
+
+	dm.Register(&platform.Device{ID: "dev-mid", NetAddr: "127.0.0.1:60030"})
+	two := []manscdp.Item{
+		{DeviceID: "dev-mid-ch1", Name: "One"},
+		{DeviceID: "dev-mid-ch2", Name: "Two"},
+	}
+	srv.mergeCatalogChannels("dev-mid", two, len(two))
+
+	select {
+	case <-be.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("ch2 auto-enrollment did not start")
+	}
+
+	// Complete catalog without ch2: the retirement lands mid-Ensure.
+	srv.mergeCatalogChannels("dev-mid", two[:1], 1)
+	require.True(t, be.retiredContains("dev-mid/dev-mid-ch2"),
+		"the host must be asked to retire the vanished channel immediately")
+	require.Equal(t, []string{
+		"ensure-start:dev-mid-ch2",
+		"retire:dev-mid-ch2",
+	}, be.eventsFor("dev-mid-ch2"), "the first retire runs while Ensure is still blocked")
+
+	close(be.release)
+
+	require.Eventually(t, func() bool {
+		ev := be.eventsFor("dev-mid-ch2")
+		return len(ev) == 4
+	}, 2*time.Second, 20*time.Millisecond, "retirement must be re-applied after the late Ensure returns")
+	require.Equal(t, []string{
+		"ensure-start:dev-mid-ch2",
+		"retire:dev-mid-ch2",
+		"ensure-end:dev-mid-ch2",
+		"retire:dev-mid-ch2",
+	}, be.eventsFor("dev-mid-ch2"),
+		"the second retire must run after Ensure created the camera")
+}
+
+// TestRetireDeviceSelf_ArchiveWinsOverInFlightAutoEnroll (#180): the
+// device-self pseudo-channel's camera can be created after the pseudo-channel
+// was retired. The archive must be re-applied once the in-flight Ensure
+// returns, or the ghost camera respawns on every registration.
+func TestRetireDeviceSelf_ArchiveWinsOverInFlightAutoEnroll(t *testing.T) {
+	cfg := testConfig(t)
+	srv, dm := startTestServer(t, cfg)
+	be := newBlockingEnroller("dev-self/dev-self")
+	srv.SetCameraEnroller(be)
+
+	dm.Register(&platform.Device{ID: "dev-self", NetAddr: "127.0.0.1:60031"})
+	dm.RegisterChannel("dev-self", &platform.Channel{ID: "dev-self", DeviceID: "dev-self"})
+	srv.autoEnrollDeviceSelf("dev-self", "127.0.0.1")
+
+	select {
+	case <-be.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("device-self auto-enrollment did not start")
+	}
+
+	// A real catalog supersedes the pseudo-channel while Ensure is blocked.
+	srv.mergeCatalogChannels("dev-self", []manscdp.Item{{DeviceID: "dev-self-ch1", Name: "Real"}}, 1)
+	require.True(t, be.archivedContains("dev-self/dev-self"),
+		"the pseudo-channel camera must be archived immediately")
+	require.Equal(t, []string{
+		"ensure-start:dev-self",
+		"archive:dev-self",
+	}, be.eventsFor("dev-self"), "the first archive runs while Ensure is still blocked")
+
+	close(be.release)
+
+	require.Eventually(t, func() bool {
+		ev := be.eventsFor("dev-self")
+		return len(ev) == 4
+	}, 2*time.Second, 20*time.Millisecond, "archive must be re-applied after the late Ensure returns")
+	require.Equal(t, []string{
+		"ensure-start:dev-self",
+		"archive:dev-self",
+		"ensure-end:dev-self",
+		"archive:dev-self",
+	}, be.eventsFor("dev-self"),
+		"the second archive must run after Ensure created the camera")
+}
+
 func (f *fakeEnroller) GB28181RecordingWanted(deviceID, channelID string) bool { return false }
 
 func (f *fakeEnroller) GB28181SubChannelID(deviceID, channelID string) string {

@@ -9,6 +9,22 @@ Releases are capability packages: merges accumulate on `main` silently
 and ship with the next tag (merge ≠ release). Only urgent security fixes
 are released out of band.
 
+## [Unreleased]
+
+### Fixed
+
+- **`platform`: auto-enrollment can no longer outlive a channel retirement
+  (#180)**: `EnsureGB28181Camera` runs in a goroutine, so a complete catalog
+  could retire a channel while the host was still creating its camera — the
+  host-side `Archive`/`Retire` callback found nothing to remove, and the
+  camera created afterwards survived as a ghost (a duplicate device-self
+  camera after every registration, or a stale catalog-channel camera). The
+  server now tracks in-flight enrollments per `(deviceID, channelID)`; when a
+  retirement lands mid-enroll it is re-applied after `Ensure` returns. The
+  `CameraEnroller`/`CameraRetirer` contracts now state that `Ensure` may run
+  concurrently with `Archive`/`Retire`, which hosts must implement
+  idempotently.
+
 ## [v0.16.2] — 2026-12-03
 
 ### Fixed
