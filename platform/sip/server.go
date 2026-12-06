@@ -95,6 +95,12 @@ type CameraEnroller interface {
 	// ArchiveGB28181Camera soft-removes the camera auto-enrolled for a
 	// channel (device-self pseudo-channel superseded by a real catalog,
 	// #352). No-op when no camera is bound to the channel.
+	//
+	// Concurrency: EnsureGB28181Camera may still be running when this is
+	// called (the library spawns enrollments in goroutines). Implementations
+	// must treat Archive as idempotent; the SIP server re-issues it after the
+	// racing Ensure returns so a camera created in the interim is removed
+	// (#180).
 	ArchiveGB28181Camera(deviceID, channelID string) error
 	// GB28181RecordingWanted reports whether the camera bound to a channel
 	// wants recording (alarm linkage leaves those sessions to the record
@@ -118,6 +124,11 @@ type CameraRetirer interface {
 	// RetireGB28181Camera archives the camera bound to a channel the device
 	// no longer lists and disconnects its sessions. No-op when no camera is
 	// bound to the channel.
+	//
+	// Concurrency: EnsureGB28181Camera for the same channel may still be
+	// running when this is called. Implementations must treat Retire as
+	// idempotent; the SIP server re-issues it after the racing Ensure returns
+	// so a camera created in the interim is retired (#180).
 	RetireGB28181Camera(deviceID, channelID string) error
 }
 
@@ -149,6 +160,14 @@ type Server struct {
 	// one merge could retire a channel the other just registered. Merges are
 	// rare (one per device catalog refresh), so one lock is enough.
 	catalogMu sync.Mutex
+
+	// enrollMu guards autoEnrolls, the in-flight host auto-enrollment records
+	// that let a retirement win against a concurrent EnsureGB28181Camera
+	// (#180). The host may still be creating the camera when a complete
+	// catalog retires the channel; without this bookkeeping the late camera
+	// survives as a ghost (Archive/Retire no-op on the not-yet-bound channel).
+	enrollMu    sync.Mutex
+	autoEnrolls map[string]*autoEnroll // autoEnrollKey -> in-flight enrollments
 
 	onInvite    func(deviceID, channelID string) // Hook for SessionManager
 	onBye       func(deviceID, channelID string) // Hook for SessionManager
@@ -537,6 +556,148 @@ func (s *Server) enroller() CameraEnroller {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.camEnroller
+}
+
+// autoEnroll tracks the in-flight EnsureGB28181Camera calls for one channel.
+// pending > 0 means the host may still be creating the camera; retired
+// records that a retirement landed while it was doing so (#180).
+type autoEnroll struct {
+	pending int
+	retired bool
+}
+
+// autoEnrollKey identifies a channel across the enrollment/retirement paths.
+// NUL cannot appear in GB28181 device/channel IDs, so the concatenation is
+// unambiguous.
+func autoEnrollKey(deviceID, channelID string) string {
+	return deviceID + "\x00" + channelID
+}
+
+// beginAutoEnroll records that an EnsureGB28181Camera call is about to run.
+// The returned closure MUST be called when Ensure returns; it reports whether
+// a retirement landed while the call was in flight.
+//
+// Call begin synchronously, before spawning the enrollment goroutine: a
+// catalog can retire the channel before the goroutine is even scheduled, and
+// retirement must see the pending enrollment to re-apply itself later (#180).
+func (s *Server) beginAutoEnroll(deviceID, channelID string) func() bool {
+	key := autoEnrollKey(deviceID, channelID)
+	s.enrollMu.Lock()
+	defer s.enrollMu.Unlock()
+	slot := s.autoEnrolls[key]
+	if slot == nil {
+		slot = &autoEnroll{}
+		if s.autoEnrolls == nil {
+			s.autoEnrolls = make(map[string]*autoEnroll)
+		}
+		s.autoEnrolls[key] = slot
+	}
+	slot.pending++
+	// A catalog that lists the channel again re-claims it, so only a
+	// retirement landing during THIS enrollment makes the completion closure
+	// re-apply the retire callback. A stale flag from an earlier cycle must
+	// not archive a camera the re-listing asked for.
+	slot.retired = false
+	return func() bool {
+		s.enrollMu.Lock()
+		defer s.enrollMu.Unlock()
+		slot.pending--
+		raced := slot.retired
+		if slot.pending == 0 {
+			delete(s.autoEnrolls, key)
+		}
+		return raced
+	}
+}
+
+// markAutoEnrollRetired flags any in-flight auto-enrollment for the channel as
+// retired, so its completion closure re-applies the retire callback once the
+// host has finished creating the camera (#180). It returns true when an
+// enrollment is in flight; the caller still issues the retire callback
+// immediately — the host may already have bound the camera, and both callbacks
+// are contractually idempotent.
+func (s *Server) markAutoEnrollRetired(deviceID, channelID string) bool {
+	key := autoEnrollKey(deviceID, channelID)
+	s.enrollMu.Lock()
+	defer s.enrollMu.Unlock()
+	slot := s.autoEnrolls[key]
+	if slot == nil || slot.pending == 0 {
+		return false
+	}
+	slot.retired = true
+	return true
+}
+
+// retireLateDeviceSelfCamera re-applies the device-self archive after a
+// retirement raced an in-flight auto-enroll: the earlier Archive found no
+// camera, so the one Ensure created afterwards must be removed now (#180).
+func (s *Server) retireLateDeviceSelfCamera(deviceID string) {
+	enrol := s.enroller()
+	if enrol == nil {
+		return
+	}
+	slog.Info("gb28181: device-self retirement raced auto-enroll — archiving the late camera",
+		"device", deviceID)
+	if err := enrol.ArchiveGB28181Camera(deviceID, deviceID); err != nil {
+		slog.Warn("gb28181: failed to archive late device-self camera", "device", deviceID, "error", err)
+	}
+}
+
+// retireLateCatalogCamera re-applies the catalog-channel retirement after a
+// retirement raced an in-flight auto-enroll (#180). Hosts that do not
+// implement CameraRetirer have no camera-retire step to repeat.
+func (s *Server) retireLateCatalogCamera(deviceID, channelID string) {
+	enrol := s.enroller()
+	if enrol == nil {
+		return
+	}
+	retirer, ok := enrol.(CameraRetirer)
+	if !ok {
+		return
+	}
+	slog.Info("gb28181: channel retirement raced auto-enroll — retiring the late camera",
+		"device", deviceID, "channel", channelID)
+	if err := retirer.RetireGB28181Camera(deviceID, channelID); err != nil {
+		slog.Warn("gb28181: failed to retire late channel camera", "device", deviceID, "channel", channelID, "error", err)
+	}
+}
+
+// autoEnrollDeviceSelf starts the speculative device-self camera enrollment
+// for a first REGISTER. The enrollment is tracked against retirement before
+// the goroutine starts, so a catalog that supersedes the pseudo-channel while
+// Ensure is still running still archives the camera it creates (#180).
+func (s *Server) autoEnrollDeviceSelf(deviceID, srcHost string) {
+	enrol := s.enroller()
+	if enrol == nil {
+		return
+	}
+	done := s.beginAutoEnroll(deviceID, deviceID)
+	go func() {
+		if err := enrol.EnsureGB28181Camera(deviceID, deviceID, "", srcHost); err != nil {
+			slog.Warn("gb28181: auto-enroll camera failed", "device", deviceID, "error", err)
+		}
+		if done() {
+			s.retireLateDeviceSelfCamera(deviceID)
+		}
+	}()
+}
+
+// autoEnrollCatalogChannel starts the background camera enrollment for one
+// catalog channel, tracked against retirement before the goroutine starts
+// (#180). errLog receives the Ensure error so callers keep their own log
+// levels/wording ("already exists" is an idempotency signal, not a warning).
+func (s *Server) autoEnrollCatalogChannel(enrol CameraEnroller, deviceID, channelID, name, srcHost string, errLog func(error)) {
+	done := s.beginAutoEnroll(deviceID, channelID)
+	go func() {
+		err := enrol.EnsureGB28181Camera(deviceID, channelID, name, srcHost)
+		raced := done()
+		if err != nil && errLog != nil {
+			errLog(err)
+		}
+		if raced {
+			s.retireLateCatalogCamera(deviceID, channelID)
+		}
+	}()
 }
 
 // SendMessage sends a SIP MESSAGE request carrying the given MANSCDP body to
@@ -1457,14 +1618,7 @@ func (s *Server) handleRegister(req sip.Request, tx sip.ServerTransaction) {
 		// so GB28181 cameras appear alongside ONVIF/RTSP cameras without manual
 		// setup. Runs in a goroutine to avoid blocking the SIP response.
 		if !channelExists && !selfSuperseded {
-			if enrol := s.enroller(); enrol != nil {
-				srcHost := hostOfAddr(req.Source())
-				go func() {
-					if err := enrol.EnsureGB28181Camera(deviceID, deviceID, "", srcHost); err != nil {
-						slog.Warn("gb28181: auto-enroll camera failed", "device", deviceID, "error", err)
-					}
-				}()
-			}
+			s.autoEnrollDeviceSelf(deviceID, hostOfAddr(req.Source()))
 		}
 	}
 
@@ -1807,19 +1961,17 @@ func (s *Server) mergeCatalogChannels(deviceID string, items []manscdp.Item, sum
 			if enrol := s.enroller(); enrol != nil {
 				name := item.Name
 				devID, chID := deviceID, item.DeviceID
-				go func() {
-					if err := enrol.EnsureGB28181Camera(devID, chID, name, srcHost); err != nil {
-						// "camera already exists" fires on every catalog
-						// refresh for enrolled channels (an idempotency
-						// signal, not an error) — Debug keeps the log
-						// readable; real failures (DB errors) stay at Warn.
-						if strings.Contains(err.Error(), "already exists") {
-							slog.Debug("gb28181: channel already enrolled", "device", devID, "channel", chID)
-						} else {
-							slog.Warn("gb28181: auto-enroll channel camera failed", "device", devID, "channel", chID, "error", err)
-						}
+				s.autoEnrollCatalogChannel(enrol, devID, chID, name, srcHost, func(err error) {
+					// "camera already exists" fires on every catalog
+					// refresh for enrolled channels (an idempotency
+					// signal, not an error) — Debug keeps the log
+					// readable; real failures (DB errors) stay at Warn.
+					if strings.Contains(err.Error(), "already exists") {
+						slog.Debug("gb28181: channel already enrolled", "device", devID, "channel", chID)
+					} else {
+						slog.Warn("gb28181: auto-enroll channel camera failed", "device", devID, "channel", chID, "error", err)
 					}
-				}()
+				})
 			}
 		}
 	}
@@ -1954,6 +2106,10 @@ func (s *Server) retireAbsentCatalogChannels(deviceID string, items []manscdp.It
 func (s *Server) retireCatalogChannel(deviceID, channelID string) {
 	slog.Info("gb28181: channel missing from complete catalog — retiring",
 		"device", deviceID, "channel", channelID)
+	if s.markAutoEnrollRetired(deviceID, channelID) {
+		slog.Info("gb28181: channel retirement landed mid-enroll — will re-apply after Ensure returns",
+			"device", deviceID, "channel", channelID)
+	}
 	idle := true
 	if ch, ok := s.deviceMgr.FindChannel(deviceID, channelID); ok {
 		idle = ch.Status.Load() == int32(platform.ChannelIdle)
@@ -2013,6 +2169,10 @@ func (s *Server) retireDeviceSelfChannel(deviceID string, items []manscdp.Item) 
 	}
 	if ch.Status.Load() != int32(platform.ChannelIdle) {
 		return // streaming (or mid-invite): leave it alone
+	}
+	if s.markAutoEnrollRetired(deviceID, deviceID) {
+		slog.Info("gb28181: device-self retirement landed mid-enroll — will re-apply after Ensure returns",
+			"device", deviceID)
 	}
 	s.deviceMgr.UnregisterChannel(deviceID, deviceID)
 	if s.db != nil {
