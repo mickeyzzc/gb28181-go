@@ -1,7 +1,7 @@
-# 互操作 CLI：gb28181（device-register / platform-uas / psmux-rtp）
+# 互操作 CLI：gb28181（device-register / platform-uas / psmux-rtp / svac-probe）
 
 `cmd/gb28181` 是 gb28181-go 库的**单一互操作命令行**——一个二进制、
-三个子命令（v0.14.0 起合并；此前为三个独立示例工具，且配置硬编码在
+四个子命令（三个子命令 v0.14.0 起合并；此前为独立示例工具，且配置硬编码在
 源码里，预编译包拿回来根本没法用）。全部配置走旗标。
 每次 [release](https://github.com/mickeyzzc/gb28181-go/releases)
 以预编译零依赖包发布（`gb28181-cli_<os>_<arch>.tar.gz`，Windows 为
@@ -16,7 +16,8 @@ windows amd64/arm64——`CGO_ENABLED=0` 纯静态，拷到树莓派、NAS、测
 | 在没有真摄像头的情况下验证一个 GB/T 28181 平台的设备侧行为 | `gb28181 device-register` |
 | 给设备端 / 级联端一个可注册、可拉流的最小平台 | `gb28181 platform-uas` |
 | 快速验证 PS 复用 + RTP 打包的媒体路径（与设备直播推流同一条代码路径） | `gb28181 psmux-rtp` |
-| 看三方怎么集成（每个子命令文件就是一份能跑的最小集成样例） | 三个源码都是 |
+| 把抓包转成可公开贴出的脱敏互操作摘要（不含地址与视频） | `gb28181 svac-probe -pcap tmp/capture.pcap` |
+| 看三方怎么集成（每个子命令文件就是一份能跑的最小集成样例） | 各子命令源码 |
 
 与 [onvif-go CLI 工具](https://github.com/mickeyzzc/onvif-go/blob/main/docs/zh-CN/onvif-go-cli.md) 的分工：那边是**运维/诊断**
 子命令（发现、体检、诊断、虚拟相机），这边是**协议角色模拟**——两个
@@ -89,6 +90,25 @@ RTP 打包（PT 96）发给进程内的 UDP 接收端，默认每 50 包打印
 角色的直播推流、级联角色的流转发用的都是这条路径）。
 
 典型用途：新架构/新平台上的二进制冒烟；媒体面问题的最小复现载体。
+
+## svac-probe —— 抓包脱敏分析
+
+读取**经典 pcap**（`tcpdump -w`，不支持 pcapng），只输出元数据：按 SSRC
+统计 RTP 包/AU、从 PS 的 PSM 识别编码（SVAC 视频 `0x80`、SVAC 音频
+`0x9B`、H.264 `0x1B`、H.265 `0x24`）、最大 RTP 时间戳步长与超过 5 秒的
+步数、RTP 扩展头是否存在、以及 SIP/SDP 是否带 `a=security` 或 `PS/90000`。
+**不保留 IP 地址、载荷字节、证书、密钥或设备 ID**——输出可直接贴到公开
+issue。`-json` 输出同样脱敏的 JSON。
+
+```sh
+tcpdump -i eth0 -s 0 -w tmp/capture.pcap 'udp host <platform>'
+gb28181 svac-probe -pcap tmp/capture.pcap
+gb28181 svac-probe -pcap tmp/capture.pcap -json
+```
+
+典型用途：在不公开视频与网络拓扑的前提下请求互操作帮助；发送抓包前确认
+其中是否真有 SVAC 与 GB35114 安全协商。脱敏清单与 issue 模板见
+[共建指南](gb28181-go-svac-contributing.md)。
 
 ## 共同说明
 

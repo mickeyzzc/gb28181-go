@@ -26,7 +26,7 @@ func TestDispatchUsageContract(t *testing.T) {
 // Known subcommands must resolve to a runner — a typo in the dispatch
 // table would otherwise fail only at runtime.
 func TestDispatchKnowsAllSubcommands(t *testing.T) {
-	for _, sub := range []string{"device-register", "platform-uas", "psmux-rtp"} {
+	for _, sub := range []string{"device-register", "platform-uas", "psmux-rtp", "svac-probe"} {
 		var fn func([]string)
 		switch sub {
 		case "device-register":
@@ -35,6 +35,8 @@ func TestDispatchKnowsAllSubcommands(t *testing.T) {
 			fn = runPlatformUAS
 		case "psmux-rtp":
 			fn = runPsmuxRTP
+		case "svac-probe":
+			fn = runSVACProbe
 		}
 		if fn == nil {
 			t.Errorf("subcommand %q has no runner", sub)

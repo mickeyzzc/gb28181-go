@@ -13,7 +13,8 @@ directory is the source of truth.
 - [Platform (UAS): the SIP server side](en-US/gb28181-go-platform.md)
 - [PS muxer and RTP packetization](en-US/gb28181-go-psmux.md)
 - [Quick start: register a camera with a platform](en-US/gb28181-go-quickstart.md)
-- [Interop CLI: one binary, three subcommands](en-US/gb28181-go-tools.md)
+- [Interop CLI: one binary, four subcommands](en-US/gb28181-go-tools.md)
+- [SVAC / GB35114 interop: what we need and how to help](en-US/gb28181-go-svac-contributing.md)
 
 **中文**
 
@@ -25,7 +26,8 @@ directory is the source of truth.
 - [平台端（UAS）：SIP 服务器一侧](zh-CN/gb28181-go-platform.md)
 - [PS 封装与 RTP 打包](zh-CN/gb28181-go-psmux.md)
 - [快速开始：把摄像头注册到平台](zh-CN/gb28181-go-quickstart.md)
-- [互操作 CLI：一个二进制、三个子命令](zh-CN/gb28181-go-tools.md)
+- [互操作 CLI：一个二进制、四个子命令](zh-CN/gb28181-go-tools.md)
+- [SVAC / GB35114 互操作共建：我们需要什么、怎么帮](zh-CN/gb28181-go-svac-contributing.md)
 
 Cross-repository guide links point at the other repositories' own
 `docs/` directories on GitHub.

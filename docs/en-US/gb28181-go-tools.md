@@ -1,7 +1,7 @@
-# Interop CLI: gb28181 (device-register / platform-uas / psmux-rtp)
+# Interop CLI: gb28181 (device-register / platform-uas / psmux-rtp / svac-probe)
 
 `cmd/gb28181` is the gb28181-go library's **single interop CLI** — one
-binary, three subcommands (unified at v0.14.0; previously three separate
+binary, four subcommands (three were unified at v0.14.0; previously separate
 example tools whose configuration was hard-coded in source, which made
 the prebuilt binaries unusable). Everything is flag-driven.
 Every [release](https://github.com/mickeyzzc/gb28181-go/releases) ships
@@ -19,7 +19,8 @@ needed.
 | Exercise a GB/T 28181 platform's device-facing behavior without a real camera | `gb28181 device-register` |
 | Give a device / cascade client a minimal platform to register and pull from | `gb28181 platform-uas` |
 | Sanity-check the PS-mux + RTP media path (the same code path the device role uses for live push) | `gb28181 psmux-rtp` |
-| See how the pieces integrate (each subcommand file is a runnable minimal integration) | all three sources |
+| Turn a tcpdump capture into a sanitized interop summary (no addresses or video) | `gb28181 svac-probe -pcap tmp/capture.pcap` |
+| See how the pieces integrate (each subcommand file is a runnable minimal integration) | all sources |
 
 Division of labor with the [onvif-go CLI](https://github.com/mickeyzzc/onvif-go/blob/main/docs/en-US/onvif-go-cli.md): those are
 **operations/diagnostics** subcommands (discover, quick-check, deep
@@ -103,6 +104,29 @@ live push and the cascade role's stream forwarding both ride it).
 
 Typical uses: binary smoke-test on a new arch/OS; the minimal
 reproducer when chasing media-path issues.
+
+## svac-probe — sanitized capture analysis
+
+Reads a **classic pcap** (`tcpdump -w`, not pcapng) and prints only
+metadata: per-SSRC RTP packet/AU counts, codec detection from the PS
+PSM (SVAC video `0x80`, SVAC audio `0x9B`, H.264 `0x1B`, H.265 `0x24`),
+largest RTP timestamp step and the count of steps over 5 seconds,
+RTP extension-header presence, and whether SIP/SDP carried `a=security`
+or `PS/90000`. **No IP address, payload byte, certificate, key or device
+ID is retained** — the output is safe to paste into a public issue.
+`-json` emits the same sanitized report as JSON.
+
+```sh
+tcpdump -i eth0 -s 0 -w tmp/capture.pcap 'udp host <platform>'
+gb28181 svac-probe -pcap tmp/capture.pcap
+gb28181 svac-probe -pcap tmp/capture.pcap -json
+```
+
+Typical uses: asking for interop help without publishing video or network
+topology; checking whether a capture actually contains SVAC and GB35114
+security negotiation before sending it. See the
+[contributor guide](gb28181-go-svac-contributing.md) for the sanitization
+checklist and the issue template.
 
 ## Common notes
 

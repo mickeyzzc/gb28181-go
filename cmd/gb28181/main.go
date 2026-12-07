@@ -10,6 +10,7 @@
 //	gb28181 device-register -platform 192.168.1.10:5060 -password secret
 //	gb28181 platform-uas -listen :5060 -password secret
 //	gb28181 psmux-rtp
+//	gb28181 svac-probe -pcap tmp/capture.pcap
 package main
 
 import (
@@ -27,6 +28,9 @@ Subcommands:
                     register into: digest auth, catalog, INVITE streaming.
   psmux-rtp         Media-path self-check: H.264 → MPEG-PS → RTP loopback
                     with packet statistics.
+  svac-probe        Analyze a tcpdump capture into a sanitized summary
+                    (RTP flows, SVAC stream types, clock jumps) — safe to
+                    paste into a public issue.
 
 Run "gb28181 <subcommand> -help" for its flags.
 `
@@ -52,6 +56,8 @@ func dispatch(args []string) int {
 		fn = runPlatformUAS
 	case "psmux-rtp":
 		fn = runPsmuxRTP
+	case "svac-probe":
+		fn = runSVACProbe
 	case "help", "-h", "-help", "--help":
 		fmt.Print(usageText)
 		return 0

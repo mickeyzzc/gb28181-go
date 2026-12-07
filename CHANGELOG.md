@@ -11,6 +11,24 @@ are released out of band.
 
 ## [Unreleased]
 
+### Added
+
+- **`probe` package + `gb28181 svac-probe` subcommand**: turns a classic
+  pcap into a **sanitized** summary — per-SSRC RTP flows, codec detection
+  from the PS PSM (including SVAC video `0x80` / audio `0x9B`), RTP
+  timestamp continuity (largest step, count of >5 s jumps), extension
+  headers and SIP/SDP `a=security` / `PS/90000` markers. No address,
+  payload byte, certificate, key or device ID is retained, so the report
+  can be pasted into a public issue. Tests generate pcap bytes in memory
+  (no capture file is committed). pcapng is rejected with an explicit hint.
+- **Bilingual SVAC/GB35114 contributor guide and issue template**: states
+  what the library already covers (A/B/C software form, SVAC as opaque PS
+  AUs), what interop needs (sample streams, hardware window, synthetic
+  cert/key vectors, tests), and a sanitization checklist for sharing
+  captures. Documents the public reference projects we studied — GmSSL,
+  NanGBD-Android, ZLMediaKit, libsvac3d — and that SVAC Alliance
+  member-only SDK/reference code is never redistributed here.
+
 ### Fixed
 
 - **`platform`: auto-enrollment can no longer outlive a channel retirement
