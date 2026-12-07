@@ -135,4 +135,7 @@ media-path issues.
   a `device.FrameHub` and you are in production wiring;
 - Platform-side persistence and events: the `DeviceStore` seam and
   `EventBus` topics are covered in the [platform manual](gb28181-go-platform.md);
-- SM-crypto scenarios: the [GB35114 manual](gb28181-go-gb35114.md).
+- SM-crypto scenarios: the [GB35114 manual](gb28181-go-gb35114.md);
+- Need SVAC samples or a hardware window from others? Generate a sanitized
+  summary with `gb28181 svac-probe -pcap tmp/capture.pcap` and open an
+  issue per the [contributor guide](gb28181-go-svac-contributing.md).

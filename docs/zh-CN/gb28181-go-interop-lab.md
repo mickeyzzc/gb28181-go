@@ -121,4 +121,7 @@ gb28181 psmux-rtp
   是 `device` 包的最小集成样例，帧源换接 `device.FrameHub` 即生产接线）；
 - 平台侧持久化/事件接缝：`DeviceStore` 接缝与 `EventBus` 主题见
   [平台端手册](gb28181-go-platform.md)；
-- 国密场景：[GB35114 手册](gb28181-go-gb35114.md)。
+- 国密场景：[GB35114 手册](gb28181-go-gb35114.md)；
+- 想让别人给你提供 SVAC 样例/真机窗口？先用
+  `gb28181 svac-probe -pcap tmp/capture.pcap` 生成脱敏摘要，按
+  [互操作共建指南](gb28181-go-svac-contributing.md) 发 issue。

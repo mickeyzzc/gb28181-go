@@ -119,13 +119,15 @@ Topic guides live **in this repository**, bilingual:
 [`docs/README.md`](docs/README.md) is the index (`docs/en-US/` and
 `docs/zh-CN/` hold the pages — quickstart, architecture, protocol
 concepts, CLI manuals, the [no-hardware full-chain lab](docs/en-US/gb28181-go-interop-lab.md),
-the [GB35114 SM-crypto manual](docs/en-US/gb28181-go-gb35114.md), testing).
+the [GB35114 SM-crypto manual](docs/en-US/gb28181-go-gb35114.md),
+the [SVAC / GB35114 contributor guide](docs/en-US/gb28181-go-svac-contributing.md),
+testing).
 Fixes and new pages land
 here by PR.
 ## Interop CLI
 
 [`cmd/gb28181`](cmd/gb28181) is a single interop CLI — one binary,
-three subcommands — and each subcommand file doubles as the runnable
+four subcommands — and each subcommand file doubles as the runnable
 integration sample for its half of the library:
 
 | Subcommand | Role | Shows |
@@ -133,6 +135,7 @@ integration sample for its half of the library:
 | [`device-register`](cmd/gb28181/device_register.go) | Device (UAC) | SIP registration, keepalive, catalog answers, synthetic frames through `device.FrameHub`, INVITE-driven streaming |
 | [`platform-uas`](cmd/gb28181/platform_uas.go) | Platform (UAS) | SIP server with digest auth, in-memory `DeviceStore` seam, alarm `EventBus` subscription, INVITE/ByeChannel flow |
 | [`psmux-rtp`](cmd/gb28181/psmux_rtp.go) | Media path | H.264 Annex-B → MPEG-PS → RTP packetization to a UDP receiver |
+| [`svac-probe`](cmd/gb28181/svac_probe.go) | Diagnostics | Sanitized pcap summary: RTP flows, SVAC stream types, clock jumps, SDP security markers |
 
 Everything is flag-driven (the old prebuilt examples hardcoded their
 configuration, which made the shipped binaries unusable):
@@ -141,6 +144,7 @@ configuration, which made the shipped binaries unusable):
 gb28181 device-register -platform 192.168.1.10:5060 -password secret -transport tcp
 gb28181 platform-uas -listen :5060 -password secret
 gb28181 psmux-rtp
+gb28181 svac-probe -pcap tmp/capture.pcap   # metadata only, safe to share
 ```
 
 Every [release](https://github.com/mickeyzzc/gb28181-go/releases)
